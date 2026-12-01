@@ -12,8 +12,13 @@ from datetime import datetime
 import pandas as pd
 
 from executrace.analytics.service import TCAUnavailable  # noqa: F401  (dashboard dùng để bắt lỗi thiếu dữ liệu)
-from executrace.analytics.service import recalculate as _service_recalculate
+from executrace.analytics.service import (
+    collect_post_trade_observations as _collect_post_trade_observations,
+    compute_order_tca_at_horizon as _compute_order_tca_at_horizon,
+    recalculate as _service_recalculate,
+)
 from executrace.config import get_db_path
+from executrace.market_data import MarketObservation
 
 # Mỗi key dashboard dùng có danh sách tên khả dĩ trong result_json (lấy tên đầu tiên có mặt); tên thật của engine đứng đầu hoặc có trong danh sách.
 KEYS = {
@@ -32,6 +37,7 @@ KEYS = {
     "vwap_cost_bps": ["vwap_cost_bps", "vwap_cost"],
     "impact_proxy_bps": ["impact_proxy_bps", "post_trade_impact_proxy_bps", "impact_proxy"],
     "warnings": ["warnings", "flags"],
+    "recommendations": ["recommendations"],
     "methodology_version": ["methodology_version"],
 }
 
@@ -119,6 +125,36 @@ def load_bundle(parent_order_id: str) -> dict:
         snaps["spread_bps"] = (snaps["ask_price_1"] - snaps["bid_price_1"]) / snaps["mid"] * 1e4
 
     return {"parent": p, "children": children, "fills": fills, "snapshots": snaps}
+
+
+def load_post_trade_observations(parent_order_id: str) -> pd.DataFrame:
+    df = _df(
+        """SELECT * FROM post_trade_observations WHERE parent_order_id=?
+           ORDER BY observation_horizon, data_timestamp, received_at""",
+        (parent_order_id,),
+    )
+    return _to_dt(df, ["received_at"])
+
+
+def load_market_observations(symbol: str, start_time: datetime, end_time: datetime) -> pd.DataFrame:
+    df = _df(
+        """SELECT * FROM market_observations
+           WHERE symbol=? AND COALESCE(data_timestamp, received_at)>=?
+             AND COALESCE(data_timestamp, received_at)<=?
+           ORDER BY COALESCE(data_timestamp, received_at), received_at""",
+        (symbol.upper(), start_time.isoformat(), end_time.isoformat()),
+    )
+    return _to_dt(df, ["data_timestamp", "received_at"])
+
+
+def import_market_observations(records: list[MarketObservation]) -> int:
+    from executrace.neo.store import IngestStore
+
+    store = IngestStore(get_db_path())
+    try:
+        return store.insert_market_observations(records)
+    finally:
+        store.close()
 
 
 def load_result(parent_order_id: str) -> dict | None:
@@ -228,3 +264,13 @@ def recalculate(parent_order_id: str) -> dict:
     Ném TCAUnavailable (kèm lý do) nếu thiếu arrival/evaluation price; không tự thay thế giá thiếu."""
     with _conn() as con:
         return _service_recalculate(con, parent_order_id)
+
+
+def refresh_post_trade_observations(parent_order_id: str) -> list[dict]:
+    with _conn() as con:
+        return _collect_post_trade_observations(con, parent_order_id)
+
+
+def calculate_horizon_tca(parent_order_id: str, horizon: str) -> dict:
+    with _conn() as con:
+        return _compute_order_tca_at_horizon(con, parent_order_id, horizon)

@@ -51,6 +51,7 @@ class NeoWsSource:
 
     Luồng: POST /auth/token (username+password) -> mở WebSocket -> gửi auth -> (stock) gửi sub stockInfo.
     Trading stream tự đẩy dữ liệu sau auth; client gửi heartbeat để server replay message thiếu.
+    Stock socket stays connected and records only messages actually sent by NEO; post-market delivery is unverified.
     Chỉ cho qua: stockInfo và order_status. Mọi message khác (OTP, số dư, thông tin cá nhân...) bị bỏ ngay.
 
     CHƯA kiểm thử với server thật. Điểm cần xác nhận lần chạy đầu: định dạng message stockInfo (bọc hay không),

@@ -29,9 +29,151 @@ class TCAResult:
     effective_spread_bps: Optional[float]
     vwap_cost_bps: Optional[float]
     warnings: tuple
+    recommendations: tuple
 
     def to_dict(self):
         return asdict(self)
+
+
+def generate_recommendations(*, side: str, target_qty: int, executed_qty: int,
+                             fill_rate_pct: float, average_execution_price: Optional[float],
+                             arrival_price: float, execution_cost: float,
+                             opportunity_cost: float, quoted_spread_bps: Optional[float],
+                             effective_spread_bps: Optional[float]) -> tuple:
+    """Tạo gợi ý kỷ luật đặt lệnh từ TCA quan sát được, không phải lời khuyên chắc chắn."""
+    recs = []
+    s = _sign(side)
+
+    if executed_qty == 0:
+        recs.append({
+            "priority": "cao",
+            "title": "Tăng khả năng khớp thay vì chờ ở mức quá xa",
+            "action": (
+                "Dành phần lớn volume cho các lần gửi nhỏ hơn, bắt đầu gần/một mức trong "
+                "best bid/ask thay vì đặt toàn bộ ở một mức xa."
+            ),
+            "reason": "Không có fill nào, trong khi opportunity cost phụ thuộc vào phần lệnh chưa khớp.",
+        })
+    elif fill_rate_pct < 80:
+        recs.append({
+            "priority": "cao",
+            "title": "Cân nhắc tăng độ chủ động để giảm phần chưa khớp",
+            "action": (
+                "Chia lệnh thành nhiều slice và nâng dần mức giá giới hạn gần phía đối diện "
+                "theo trần thời gian. Không gửi một khối lớn ngay lập tức."
+            ),
+            "reason": f"Fill rate chỉ khoảng {fill_rate_pct:.1f}% nên opportunity cost đang là rủi ro đáng chú ý.",
+        })
+
+    if average_execution_price is not None:
+        adverse_exec = s * (average_execution_price - arrival_price)
+        if adverse_exec > 0:
+            adverse_bps = adverse_exec / arrival_price * 10_000
+            if side.upper() == "BUY":
+                recs.append({
+                    "priority": "cao",
+                    "title": "Giảm mức bám mua chủ động",
+                    "action": (
+                        "Với các slice mua tiếp theo, ưu tiên limit gần best bid/mid và tăng giá từ "
+                        "từ từ thay vì chủ động mua ngay tại ask."
+                    ),
+                    "reason": f"Giá khớp TB cao hơn arrival khoảng {adverse_bps:.2f} bps.",
+                })
+            else:
+                recs.append({
+                    "priority": "cao",
+                    "title": "Giảm mức bám bán chủ động",
+                    "action": (
+                        "Với các slice bán tiếp theo, ưu tiên limit gần best ask/mid và hạ giá từ "
+                        "từ thay vì chủ động bán ngay tại bid."
+                    ),
+                    "reason": f"Giá khớp TB thấp hơn arrival khoảng {adverse_bps:.2f} bps.",
+                })
+
+    wide_bps = []
+    if quoted_spread_bps is not None:
+        wide_bps.append(("quoted spread", quoted_spread_bps))
+    if effective_spread_bps is not None:
+        wide_bps.append(("effective spread", effective_spread_bps))
+    max_spread = max((abs(v) for _, v in wide_bps), default=0.0)
+    if max_spread >= 30:
+        recs.append({
+            "priority": "cao",
+            "title": "Hạn chế crossing toàn phần trong phiên thanh khoản thấp",
+            "action": (
+                "Đặt nhiều limit nhỏ theo từng lô, xem xét kích thước khoảng 10-25% khối lượng "
+                "hiển thị tốt nhất, và dừng gia tăng chủ động khi spread lớn."
+            ),
+            "reason": f"Spread quan sát được có mức cao nhất khoảng {max_spread:.2f} bps.",
+        })
+
+    unfilled_qty = target_qty - executed_qty
+    if unfilled_qty > 0 and opportunity_cost > 0:
+        recs.append({
+            "priority": "trung bình",
+            "title": "Ưu tiên đúng phần khối lượng còn thiếu",
+            "action": (
+                "Theo dõi deadline còn lại, điều chỉnh kích thước slice và mức chủ động để cải "
+                "thiện phần chưa khớp thay vì gửi lệnh quá lớn khi dòng giá chuyển bất lợi."
+            ),
+            "reason": f"Còn {unfilled_qty:,} cổ phiếu chưa khớp; opportunity cost dương trong kết quả.",
+        })
+
+    if not recs:
+        recs.append({
+            "priority": "trung bình",
+            "title": "Duy trì chiến lược slice có kiểm soát",
+            "action": (
+                "Chia lệnh thành các slice đều, theo dõi fill rate, spread và mức giá theo từng phút "
+                "trước khi tăng độ chủ động."
+            ),
+            "reason": "TCA hiện không cho thấy một điểm bất lợi vượt trội; dữ liệu vẫn cần được kiểm tra tiếp.",
+        })
+
+    return tuple(recs[:4])
+
+
+def calculate_pretrade_estimate(*, side: str, target_qty: int, decision_price: float,
+                                bid: Optional[float], ask: Optional[float],
+                                fee_bps: float = 0.0) -> dict:
+    """Ước tính trước giao dịch không cần fill hoặc neo_order_id."""
+    s = _sign(side)
+    if not isinstance(target_qty, int) or target_qty <= 0:
+        raise ValueError("target_qty must be a positive integer")
+    if decision_price <= 0:
+        raise ValueError("decision_price must be positive")
+    if bid is None or ask is None or bid <= 0 or ask < bid:
+        return {
+            "status": "unavailable",
+            "reason": "Chưa có snapshot bid/ask hợp lệ để ước tính.",
+            "slice_qty": None,
+            "passive_limit": None,
+            "aggressive_limit": None,
+            "spread_bps": None,
+            "estimated_cost_bps": None,
+        }
+
+    mid = (bid + ask) / 2
+    spread_bps = (ask - bid) / mid * 10_000
+    passive_limit = bid if side.upper() == "BUY" else ask
+    aggressive_limit = ask if side.upper() == "BUY" else bid
+    from_mid_passive = s * (passive_limit - mid) / mid * 10_000
+    estimated_cost_bps = abs(from_mid_passive) + spread_bps / 2 + fee_bps
+    slice_qty = max(100, int(round(target_qty / 6 / 100) * 100))
+    slice_qty = min(slice_qty, target_qty)
+
+    return {
+        "status": "available",
+        "mid": mid,
+        "bid": bid,
+        "ask": ask,
+        "slice_qty": slice_qty,
+        "passive_limit": passive_limit,
+        "aggressive_limit": aggressive_limit,
+        "spread_bps": spread_bps,
+        "estimated_cost_bps": estimated_cost_bps,
+        "reason": "Ước tính tham khảo dựa trên bid/ask mới nhất, chưa bao gồm tác động lệnh và mức khớp thực tế.",
+    }
 
 
 def _sign(side: str) -> int:
@@ -120,6 +262,18 @@ def calculate_tca(*, side: str, target_qty: int, decision_price: float,
     if unfilled:
         warnings.append("Unfilled quantity included in opportunity cost.")
 
+    recommendations = generate_recommendations(
+        side=side,
+        target_qty=target_qty,
+        executed_qty=executed,
+        fill_rate_pct=fill_rate,
+        average_execution_price=avg,
+        arrival_price=arrival_price,
+        execution_cost=execution,
+        opportunity_cost=opportunity,
+        quoted_spread_bps=quoted,
+        effective_spread_bps=effective,
+    )
     return TCAResult(target_qty, executed, unfilled, fill_rate, avg, delay,
                      execution, opportunity, explicit, total, bps, quoted,
-                     effective, vwap_cost, tuple(warnings))
+                     effective, vwap_cost, tuple(warnings), recommendations)

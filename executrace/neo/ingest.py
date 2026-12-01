@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from datetime import datetime
 from typing import Optional
 
+from ..config import VN_TZ
+from ..market_data import MarketObservation, parse_market_session
 from .config import IngestConfig
 from .models import OrderEvent, RejectedEvent
-from .normalizers import DEFAULT_ORDER_MAP, get_path, normalize_order_event, normalize_snapshot
+from .normalizers import DEFAULT_ORDER_MAP, get_path, normalize_order_event, normalize_snapshot, parse_time
 from .store import IngestStore
 
 
@@ -54,6 +57,26 @@ class Ingestor:
     def _stock(self, payload: dict, recv) -> str:
         c = self.cfg
         snap = normalize_snapshot(payload, c.stock_map, c.price_multiplier, recv, c.allow_receive_time)
+        timestamp_path = c.stock_map.get("timestamp", "timestamp")
+        data_timestamp = parse_time(get_path(payload, timestamp_path))
+        received_at = parse_time(recv) or datetime.now(VN_TZ).replace(tzinfo=None)
+        self.store.insert_market_observation(MarketObservation(
+            symbol=snap.symbol,
+            data_timestamp=data_timestamp,
+            received_at=received_at,
+            last_price=snap.last_price,
+            bid_price=snap.bid_price_1 if data_timestamp else None,
+            ask_price=snap.ask_price_1 if data_timestamp else None,
+            open_price=None,
+            high_price=None,
+            low_price=None,
+            volume=snap.total_volume,
+            source="NEO",
+            source_type="unknown",
+            observation_kind="quote",
+            data_quality_status="exchange_timestamped" if data_timestamp else "receive_time_only",
+            market_session=parse_market_session(None, data_timestamp),
+        ))
         if self.log_all_stock_raw:
             self.store.log_raw("stock", payload, "PROCESSED", ",".join(snap.flags) or None, recv)
         return "PROCESSED" if self.store.insert_snapshot(snap) else "DUPLICATE"

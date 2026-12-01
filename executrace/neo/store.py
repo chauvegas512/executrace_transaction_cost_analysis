@@ -6,8 +6,10 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime
-from typing import Optional
+from typing import Iterable, Optional
 
+from ..market_data import MarketObservation, as_iso, observation_id
+from ..data.database import initialize_database
 from .models import OrderEvent, SnapshotRecord
 
 AUX_SCHEMA = """
@@ -36,6 +38,7 @@ def _iso(ts: datetime) -> str:
 class IngestStore:
     def __init__(self, db_path: str):
         self.db_path = db_path
+        initialize_database(db_path)
         self.con = sqlite3.connect(db_path, check_same_thread=False)
         self.con.row_factory = sqlite3.Row
         self.con.execute("PRAGMA journal_mode=WAL")
@@ -74,6 +77,52 @@ class IngestStore:
                VALUES (?,?,?,?,?,?,?,?,?,?,'NEO')""",
             (s.snapshot_id, s.symbol, _iso(s.timestamp), s.bid_price_1, s.bid_volume_1, s.ask_price_1,
              s.ask_volume_1, s.last_price, s.total_volume, s.total_value))
+        self.con.commit()
+        return cur.rowcount == 1
+
+    def insert_market_observation(self, record: MarketObservation) -> bool:
+        return self.insert_market_observations([record]) == 1
+
+    def insert_market_observations(self, records: Iterable[MarketObservation]) -> int:
+        values = [
+            (observation_id(record), record.symbol, as_iso(record.data_timestamp), as_iso(record.received_at),
+             record.last_price, record.bid_price, record.ask_price, record.open_price, record.high_price,
+             record.low_price, record.volume, record.source, record.source_type, record.observation_kind,
+             record.data_quality_status, record.market_session)
+            for record in records
+        ]
+        if not values:
+            return 0
+        before = self.con.total_changes
+        cur = self.con.execute(
+            """INSERT OR IGNORE INTO market_observations
+               (observation_id, symbol, data_timestamp, received_at, last_price, bid_price, ask_price,
+                open_price, high_price, low_price, volume, source, source_type, observation_kind,
+                data_quality_status, market_session)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            values[0],
+        ) if len(values) == 1 else self.con.executemany(
+            """INSERT OR IGNORE INTO market_observations
+               (observation_id, symbol, data_timestamp, received_at, last_price, bid_price, ask_price,
+                open_price, high_price, low_price, volume, source, source_type, observation_kind,
+                data_quality_status, market_session)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            values,
+        )
+        self.con.commit()
+        return self.con.total_changes - before
+
+    def insert_post_trade_observation(self, row: dict) -> bool:
+        cur = self.con.execute(
+            """INSERT OR IGNORE INTO post_trade_observations
+               (observation_id, parent_order_id, symbol, observation_horizon, observation_time,
+                reference_price, last_price, bid_price, ask_price, source, source_type, data_timestamp, received_at,
+                data_quality_status, market_session, market_observation_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            tuple(row[key] for key in (
+                "observation_id", "parent_order_id", "symbol", "observation_horizon", "observation_time",
+                "reference_price", "last_price", "bid_price", "ask_price", "source", "source_type", "data_timestamp",
+                "received_at", "data_quality_status", "market_session", "market_observation_id")))
         self.con.commit()
         return cur.rowcount == 1
 

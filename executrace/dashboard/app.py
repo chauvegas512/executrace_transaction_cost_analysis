@@ -7,6 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # chạy trực tiếp bằng `streamlit run` vẫn import được
 
 import json
+import io
 from datetime import datetime, time
 from textwrap import dedent
 
@@ -16,6 +17,8 @@ import streamlit as st
 
 from executrace.config import get_db_path, get_report_dir
 from executrace.dashboard import adapter as ad
+from executrace.analytics.tca import calculate_pretrade_estimate
+from executrace.market_data import CsvOHLCVAdapter
 
 st.set_page_config(page_title="EXECUTRACE", page_icon="📉", layout="wide")
 
@@ -105,6 +108,25 @@ def screen_create() -> None:
         if snap:
             st.caption(f"Snapshot NEO gần nhất: {snap['timestamp']} · bid {snap['bid_price_1']:,.0f} / "
                        f"ask {snap['ask_price_1']:,.0f}. Arrival/evaluation sẽ được chụp theo thời điểm lệnh.")
+            plan = calculate_pretrade_estimate(
+                side=side,
+                target_qty=int(qty),
+                decision_price=dp,
+                bid=snap["bid_price_1"],
+                ask=snap["ask_price_1"],
+            )
+            if plan["status"] == "available":
+                st.subheader("Ước tính đặt lệnh trước giao dịch")
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Spread", fmt_bps(plan["spread_bps"]))
+                c2.metric("Chi phí tham khảo", fmt_bps(plan["estimated_cost_bps"]))
+                c3.metric("Khuyến nghị chia", f"{plan['slice_qty']:,.0f} cổ phiếu/lần")
+                st.info(
+                    f"Nên xem xét limit thụ động khoảng **{plan['passive_limit']:,.0f} VND** "
+                    f"(hoặc limit chủ động khoảng **{plan['aggressive_limit']:,.0f} VND** nếu cần khớp nhanh). "
+                    f"Ước tính chia thành 6 slice, khoảng {plan['slice_qty']:,.0f} cổ phiếu mỗi slice."
+                )
+                st.caption(plan["reason"])
         else:
             st.caption("Chưa có snapshot NEO cho mã này; arrival/evaluation price sẽ được để trống cho đến khi có dữ liệu.")
 
@@ -249,6 +271,23 @@ def screen_tca(pid: str | None = None) -> None:
                 help="Proxy, KHÔNG phải market impact nhân quả.")
     if r["vwap_cost_bps"] is None:
         st.caption("VWAP cost: không có dữ liệu thị trường đủ điều kiện nên không hiển thị.")
+
+    st.subheader("Gợi ý cách đặt lệnh")
+    recommendations = r["_raw"].get("recommendations") or r["recommendations"]
+    if recommendations:
+        for rec in recommendations:
+            priority = rec.get("priority", "trung bình")
+            title = rec.get("title", "Gợi ý")
+            action = rec.get("action", "")
+            reason = rec.get("reason", "")
+            if priority == "cao":
+                st.warning(f"**{title}**\n\n{action}\n\n_Cơ sở: {reason}_")
+            else:
+                st.info(f"**{title}**\n\n{action}\n\n_Cơ sở: {reason}_")
+        st.caption("Gợi ý chỉ là chiến lược dựa trên dữ liệu TCA quan sát được, không thay thế kế hoạch rủi ro "
+                   "hoặc đảm bảo mức giá tốt hơn.")
+    else:
+        st.info("Chưa có gợi ý vì kết quả TCA chưa tạo danh sách chiến lược.")
 
     b_snaps, fills = b["snapshots"], b["fills"]
     if not fills.empty and not b_snaps.empty:
@@ -421,9 +460,286 @@ def screen_simulated() -> None:
         pid = st.selectbox("Chọn lệnh mô phỏng", list(labels), index=default_index,
                            format_func=labels.get, key="simulated_order")
         screen_tca(pid)
+        screen_post_trade_monitor(pid)
         with st.expander("Theo dõi lệnh và tải báo cáo"):
             screen_monitor(pid)
             screen_report(pid)
+
+
+def screen_post_trade_monitor(parent_order_id: str) -> None:
+    st.subheader("Post-trade Monitoring")
+    st.caption(
+        "Horizon tính từ fill cuối. Benchmark hậu giao dịch được lưu riêng; "
+        "không ghi đè evaluation_price hoặc kết quả TCA gốc."
+    )
+    status_key = f"post_trade_status_{parent_order_id}"
+    if st.button("Cập nhật quan sát theo horizon", key=f"refresh_post_trade_{parent_order_id}"):
+        try:
+            outcomes = ad.refresh_post_trade_observations(parent_order_id)
+            st.session_state[status_key] = outcomes
+            available = sum(row["status"] == "available" for row in outcomes)
+            st.success(f"Đã tìm thấy {available}/{len(outcomes)} horizon có dữ liệu.")
+        except ad.TCAUnavailable as exc:
+            st.error(f"Không thể cập nhật: {exc}")
+
+    observations = ad.load_post_trade_observations(parent_order_id)
+    if observations.empty:
+        st.info("Chưa có quan sát hậu giao dịch. Cập nhật sau khi có fill cuối và dữ liệu thị trường.")
+        for item in st.session_state.get(status_key, []):
+            if item["status"] == "unavailable":
+                st.caption(f"{item['horizon']}: {item['reason']}")
+        return
+
+    by_horizon = {
+        horizon: rows.iloc[-1]
+        for horizon, rows in observations.groupby("observation_horizon", sort=False)
+    }
+    horizon_order = ["5m", "15m", "30m", "60m", "session_end", "eod_close", "t_plus_1"]
+    display_names = {
+        "5m": "5 phút", "15m": "15 phút", "30m": "30 phút", "60m": "60 phút",
+        "session_end": "Cuối phiên", "eod_close": "Giá đóng cửa", "t_plus_1": "T+1",
+    }
+    selected = st.selectbox(
+        "Chọn mốc đánh giá",
+        [h for h in horizon_order if h in by_horizon],
+        format_func=lambda h: display_names[h],
+        key=f"post_trade_horizon_{parent_order_id}",
+    )
+    alternative_results = {}
+    alternative_errors = {}
+    comparison = []
+    baseline = ad.load_result(parent_order_id)
+    if baseline is not None:
+        original_inputs = baseline["_raw"].get("inputs", {})
+        comparison.append({
+            "Mốc đánh giá": "TCA gốc",
+            "Benchmark": original_inputs.get("evaluation_price"),
+            "IS (VND)": baseline["is_vnd"],
+            "IS (bps)": baseline["is_bps"],
+            "Nguồn": "TCA đã lưu",
+            "Trạng thái": "Bản gốc",
+        })
+    for horizon in horizon_order:
+        if horizon not in by_horizon:
+            continue
+        try:
+            result = ad.calculate_horizon_tca(parent_order_id, horizon)
+            alternative_results[horizon] = result
+            comparison.append({
+                "Mốc đánh giá": display_names[horizon],
+                "Benchmark": float(by_horizon[horizon]["last_price"]),
+                "IS (VND)": result["implementation_shortfall"],
+                "IS (bps)": result["implementation_shortfall_bps"],
+                "Nguồn": by_horizon[horizon]["source"],
+                "Trạng thái": "Có thể tính",
+            })
+        except ad.TCAUnavailable as exc:
+            alternative_errors[horizon] = str(exc)
+            comparison.append({
+                "Mốc đánh giá": display_names[horizon],
+                "Benchmark": float(by_horizon[horizon]["last_price"]),
+                "IS (VND)": None,
+                "IS (bps)": None,
+                "Nguồn": by_horizon[horizon]["source"],
+                "Trạng thái": str(exc),
+            })
+    st.dataframe(
+        pd.DataFrame(comparison).style.format(
+            {"Benchmark": "{:,.2f}", "IS (VND)": "{:,.0f}", "IS (bps)": "{:+,.2f}"},
+            na_rep="–",
+        ),
+        width="stretch",
+        hide_index=True,
+    )
+    selected_row = by_horizon[selected]
+    bundle = ad.load_bundle(parent_order_id)
+    parent, fills = bundle["parent"], bundle["fills"]
+    price = float(selected_row["last_price"])
+    side_sign = 1 if parent["side"] == "BUY" else -1
+    executed_qty = int(fills["execution_qty"].sum()) if not fills.empty else 0
+    avg_price = float(fills["notional"].sum() / executed_qty) if executed_qty else None
+    final_fill = fills.sort_values(["execution_time", "fill_id"]).iloc[-1] if not fills.empty else None
+    final_fill_price = float(final_fill["execution_price"]) if final_fill is not None else None
+
+    references = [
+        ("Decision", parent.get("decision_price")),
+        ("Arrival", parent.get("arrival_price")),
+        ("Giá khớp TB", avg_price),
+        ("Fill cuối", final_fill_price),
+    ]
+    movement_rows = []
+    for label, reference in references:
+        valid_reference = reference is not None and not pd.isna(reference) and float(reference) > 0
+        movement_rows.append({
+            "Mốc tham chiếu": label,
+            "Giá tham chiếu": reference if valid_reference else None,
+            "Biến động giá (bps)": (price / float(reference) - 1) * 10_000 if valid_reference else None,
+        })
+    st.dataframe(
+        pd.DataFrame(movement_rows).style.format(
+            {"Giá tham chiếu": "{:,.2f}", "Biến động giá (bps)": "{:+,.2f}"}, na_rep="–",
+        ),
+        width="stretch",
+        hide_index=True,
+    )
+
+    m1, m2, m3 = st.columns(3)
+    post_move = (
+        side_sign * (price - final_fill_price) / final_fill_price * 10_000
+        if final_fill_price else None
+    )
+    m1.metric("Price movement từ fill cuối", fmt_bps(post_move),
+              help="Dấu dương = biến động bất lợi theo chiều giao dịch.")
+    if selected == "eod_close" and avg_price:
+        close_vs_execution = side_sign * (avg_price - price) / price * 10_000
+        m2.metric("Execution so với close", fmt_bps(close_vs_execution),
+                  help="Dấu dương = execution kém thuận lợi hơn giá close.")
+        unfilled_qty = max(int(parent["target_qty"]) - executed_qty, 0)
+        arrival = parent.get("arrival_price")
+        eod_opportunity = (
+            side_sign * unfilled_qty * (price - float(arrival))
+            if arrival is not None and not pd.isna(arrival) else None
+        )
+        m3.metric("Opportunity cost tại close", fmt_vnd(eod_opportunity))
+    else:
+        m2.metric("Execution so với close", "–")
+        m3.metric("Opportunity cost tại close", "–")
+
+    arrival = parent.get("arrival_price")
+    if avg_price and arrival is not None and not pd.isna(arrival) and float(arrival) > 0 and post_move is not None:
+        execution_edge = side_sign * (avg_price - float(arrival)) / float(arrival)
+        movement_edge = post_move / 10_000
+        if execution_edge == 0 or movement_edge == 0:
+            behavior = "Không rõ"
+        elif execution_edge * movement_edge > 0:
+            behavior = "Tiếp diễn"
+        else:
+            behavior = "Đảo chiều"
+        st.metric(
+            "Diễn biến sau execution", behavior,
+            help="So sánh hướng execution bất lợi/lợi so với arrival với biến động giá từ fill cuối.",
+        )
+
+    alternative = alternative_results.get(selected)
+    if alternative is not None:
+        st.metric(
+            f"IS tại {display_names[selected]} (không ghi đè TCA gốc)",
+            fmt_bps(alternative["implementation_shortfall_bps"]),
+        )
+    else:
+        st.caption(
+            f"Chưa thể so sánh IS tại horizon {display_names[selected]}: "
+            f"{alternative_errors.get(selected, 'không có lý do lỗi được trả về')}."
+        )
+
+    data_timestamp = selected_row["data_timestamp"]
+    if data_timestamp is None or pd.isna(data_timestamp):
+        data_timestamp = "không có; dùng receipt time"
+    st.caption(
+        f"Nguồn: {selected_row['source']} ({selected_row['source_type']}) · "
+        f"data timestamp: {data_timestamp} · "
+        f"received at: {selected_row['received_at']} · chất lượng: {selected_row['data_quality_status']} · "
+        f"session: {selected_row['market_session']}."
+    )
+    for item in st.session_state.get(status_key, []):
+        if item["status"] == "unavailable":
+            st.caption(f"{item['horizon']}: {item['reason']}")
+
+    final_time = pd.to_datetime(final_fill["execution_time"]) if final_fill is not None else None
+    if final_time is not None:
+        series = ad.load_market_observations(
+            parent["symbol"], final_time - pd.Timedelta(minutes=5),
+            final_time + pd.Timedelta(days=8),
+        )
+        if not series.empty:
+            series["plot_time"] = series["data_timestamp"].fillna(series["received_at"])
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(
+                x=series["plot_time"], y=series["last_price"], mode="lines+markers",
+                name="Market observations",
+                customdata=series[["source", "source_type", "data_quality_status"]],
+                hovertemplate="%{x}<br>Giá %{y:,.2f}<br>%{customdata[0]} · %{customdata[1]}<br>"
+                              "%{customdata[2]}<extra></extra>",
+            ))
+            if not fills.empty:
+                fig.add_trace(go.Scatter(
+                    x=fills["execution_time"], y=fills["execution_price"], mode="markers",
+                    name="Execution fills", marker=dict(symbol="diamond", size=10),
+                ))
+            fig.update_layout(
+                title="Diễn biến giá sau fill cuối (nguồn/thời gian hiển thị khi hover)",
+                height=360, hovermode="x unified", yaxis_title="Giá (VND)",
+                margin=dict(l=10, r=10, t=50, b=10),
+            )
+            st.plotly_chart(fig, width="stretch")
+        else:
+            st.info("Không có chuỗi giá thị trường để vẽ cho khoảng sau fill.")
+
+    st.dataframe(
+        observations[["observation_horizon", "observation_time", "last_price", "source",
+                      "source_type", "data_quality_status", "market_session"]],
+        width="stretch", hide_index=True,
+    )
+
+
+def screen_pretrade_estimate() -> None:
+    st.header("Ước tính Pre-trade")
+    st.caption(
+        "Tra cứu quote NEO gần nhất đã lưu để ước tính spread trước giao dịch. "
+        "Không tạo parent order, không ghi dữ liệu và không cần order ID."
+    )
+    with st.form("standalone_pretrade_estimate"):
+        c1, c2, c3 = st.columns(3)
+        symbol = c1.text_input("Mã cổ phiếu", "MWG")
+        side = c2.selectbox("Chiều giao dịch", ["BUY", "SELL"])
+        qty = c3.number_input(
+            "Khối lượng dự kiến (cổ phiếu)", min_value=100, step=100, value=10_000
+        )
+        estimate = st.form_submit_button("Ước tính", type="primary")
+
+    if not estimate:
+        return
+    if not symbol.strip():
+        st.error("Mã cổ phiếu không được để trống.")
+        return
+
+    snap = ad.latest_snapshot(symbol.strip())
+    if snap is None:
+        st.warning(f"Chưa có snapshot NEO cho mã {symbol.strip().upper()}; không thể ước tính.")
+        return
+
+    st.caption(f"Snapshot NEO gần nhất đã lưu: {snap['timestamp']}")
+    st.warning(
+        "Timestamp này không đảm bảo quote còn mới hoặc đang giao dịch. "
+        "Đặc biệt ngoài giờ, không xem snapshot cũ là giá thị trường hiện tại."
+    )
+
+    bid, ask = snap.get("bid_price_1"), snap.get("ask_price_1")
+    if pd.isna(bid) or pd.isna(ask) or bid <= 0 or ask < bid:
+        st.warning("Snapshot không có bid/ask hợp lệ; không tạo ước tính.")
+        return
+
+    plan = calculate_pretrade_estimate(
+        side=side,
+        target_qty=int(qty),
+        decision_price=(float(bid) + float(ask)) / 2,
+        bid=float(bid),
+        ask=float(ask),
+    )
+    if plan["status"] != "available":
+        st.warning(plan["reason"])
+        return
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Bid / Ask", f"{bid:,.0f} / {ask:,.0f} VND")
+    c2.metric("Spread tham khảo", fmt_bps(plan["spread_bps"]))
+    c3.metric("Chi phí tham khảo", fmt_bps(plan["estimated_cost_bps"]))
+    st.info(
+        f"Limit thụ động tham khảo: **{plan['passive_limit']:,.0f} VND** · "
+        f"Limit chủ động tham khảo: **{plan['aggressive_limit']:,.0f} VND** · "
+        f"Slice tham khảo: **{plan['slice_qty']:,.0f} cổ phiếu**."
+    )
+    st.caption(plan["reason"])
 
 
 # ----------------------------------------------------------------- real-data page
@@ -466,15 +782,39 @@ def screen_real_data() -> None:
         pid = st.selectbox("Chọn lệnh thực cần phân tích", list(labels), index=default_index,
                            format_func=labels.get, key="real_order")
         screen_tca(pid)
+        screen_post_trade_monitor(pid)
         with st.expander("Theo dõi fills và tải báo cáo"):
             screen_monitor(pid)
             screen_report(pid)
 
+    with st.expander("Nạp dữ liệu lịch sử từ provider"):
+        st.caption(
+            "CSV cần symbol,timestamp,close (hoặc Date,Close); tùy chọn open,high,low,volume,bid,ask,market_session. "
+            "Nguồn và độ trễ do người dùng khai báo, EXECUTRACE không xác minh quyền sử dụng/delay."
+        )
+        upload = st.file_uploader("Chọn CSV OHLCV/quote", type=["csv"], key="market_history_csv")
+        source = st.text_input("Tên provider/nguồn", value="", key="market_history_source")
+        source_type = st.selectbox(
+            "Loại dữ liệu theo công bố của provider",
+            ["unknown", "real", "delayed", "simulated"],
+            key="market_history_source_type",
+        )
+        if upload is not None and st.button("Nạp dữ liệu thị trường", key="import_market_history"):
+            try:
+                text = upload.getvalue().decode("utf-8-sig")
+                records = CsvOHLCVAdapter().read(io.StringIO(text), source, source_type)
+                count = ad.import_market_observations(records)
+                st.success(f"Đã nạp {count:,} quan sát mới; dữ liệu trùng đã được bỏ qua.")
+            except (UnicodeDecodeError, ValueError) as exc:
+                st.error(f"Không nạp được CSV: {exc}")
+
     with st.expander("Lưu ý về NEO và xem dữ liệu ngoài giờ"):
         st.markdown(dedent(r"""
-            - Trong giờ giao dịch, chạy `.\run neo live --symbols MWG` để ghi snapshots và sự kiện NEO vào database; cần cấu hình đăng nhập NEO trong `.env`.
+            - Chạy `.\run neo live --symbols MWG` để ghi mọi stockInfo mà NEO thực sự phát; ứng dụng không giả định WebSocket tiếp tục phát sau giờ giao dịch.
             - Liên kết `orderId` bằng `.\run neo link --neo-order-id <orderId> --parent-id <PO-id>`, rồi chạy `.\run neo finalize --parent-id <PO-id>` sau thời điểm đánh giá.
-            - Ngoài giờ, dashboard chỉ phân tích dữ liệu đã lưu. `.\run neo record` tạo JSONL, chưa ghi vào DB; nạp file sau bằng `.\run neo replay --file neo_raw.jsonl`.
+            - NEO stockInfo hiện không có exchange timestamp trong mapping; observation được đánh dấu `receive_time_only`, không xem bid/ask của nó là quote post-trade xác thực.
+            - Ngoài giờ, nạp CSV lịch sử từ provider để có OHLCV/close hoặc intraday observations nếu nguồn cấp. Daily close không có bid/ask nên không dùng tính spread.
+            - `.\run neo record` tạo JSONL, chưa ghi vào DB; nạp file sau bằng `.\run neo replay --file neo_raw.jsonl`.
             - Thiếu fills, snapshots hoặc benchmark thì TCA sẽ báo thiếu dữ liệu, không tự tạo kết quả giả.
         """).strip())
 
@@ -487,9 +827,13 @@ def main() -> None:
     st.title("EXECUTRACE")
     st.caption("Phân tích chi phí thực thi lệnh (TCA) — cổ phiếu Việt Nam.")
     st.sidebar.title("EXECUTRACE")
-    page = st.sidebar.radio("Chọn trang", ["Mô phỏng", "Dữ liệu thực"])
+    page = st.sidebar.radio(
+        "Chọn trang", ["Mô phỏng", "Dữ liệu thực", "Ước tính Pre-trade"]
+    )
     if page == "Mô phỏng":
         screen_simulated()
+    elif page == "Ước tính Pre-trade":
+        screen_pretrade_estimate()
     else:
         screen_real_data()
 

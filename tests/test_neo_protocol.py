@@ -85,6 +85,11 @@ class TestNeoMapping(Base):
         self.assertEqual((r["bid_price_1"], r["ask_price_1"], r["last_price"], r["source"]),
                          (29750.0, 29800.0, 29800.0, "NEO"))
         self.assertEqual(r["timestamp"], "2026-11-16T10:00:00.123000")
+        observation = self.store.con.execute("SELECT * FROM market_observations").fetchone()
+        self.assertIsNone(observation["data_timestamp"])
+        self.assertEqual(observation["data_quality_status"], "receive_time_only")
+        self.assertIsNone(observation["bid_price"])
+        self.assertIsNone(observation["ask_price"])
 
     def test_order_flow_fill_dedupe_by_streamid_and_vn_time(self):
         self.store.link("0001090226013174", "PO1")

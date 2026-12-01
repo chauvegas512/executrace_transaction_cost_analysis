@@ -182,6 +182,12 @@ Label it as a proxy, not causal market impact. A causal estimate requires a stro
 ### `market_snapshots`
 `snapshot_id` (PK), `symbol`, `timestamp`, `bid_price_1`, `bid_volume_1`, `ask_price_1`, `ask_volume_1`, `last_price`, `total_volume`, `total_value`, `source`.
 
+### `market_observations`
+Provider-neutral observations with separate `data_timestamp` and `received_at`, OHLCV/quote fields, source type, quality status and market session. The source observation ID is stable and duplicate imports are ignored.
+
+### `post_trade_observations`
+Immutable-by-source horizon benchmarks for a parent order, including the final-fill reference price, observed price, provider observation ID, timestamps, quality and session. Alternative horizons are not written into the original `parent_orders.evaluation_price` or `tca_results`.
+
 ### `tca_results`
 `parent_order_id` (FK), `methodology_version`, `result_json`, `calculation_time`.
 
@@ -210,6 +216,7 @@ Treat `stockInfo` as top-of-book data, not full market depth. Verify current end
 - Evaluation price: captured market snapshot at evaluation deadline.
 - Fees and taxes: configured fee schedule or explicit assumptions.
 - Historical intraday data: collected prospectively or licensed from a suitable source if required.
+- NEO `stockInfo` post-market delivery and historical per-stock OHLCV API are not confirmed by the current integration; post-trade horizons are only available when matching observations have been collected/imported.
 
 Every record carries `NEO`, `SIMULATED` or `USER_INPUT`. Reports disclose data provenance and must never present simulated fills as actual executions.
 

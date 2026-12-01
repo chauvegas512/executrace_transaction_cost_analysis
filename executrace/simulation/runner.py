@@ -28,6 +28,11 @@ def clear_simulated(con: sqlite3.Connection) -> None:
     for sql in ("DELETE FROM tca_results WHERE parent_order_id LIKE 'SIM-%'",
                 "DELETE FROM execution_fills WHERE fill_id LIKE 'SIM-%'",
                 "DELETE FROM child_orders WHERE child_order_id LIKE 'SIM-%'",
+                """DELETE FROM post_trade_observations
+                   WHERE parent_order_id LIKE 'SIM-%'
+                      OR market_observation_id IN
+                         (SELECT observation_id FROM market_observations WHERE source='SIMULATED')""",
+                "DELETE FROM market_observations WHERE source='SIMULATED'",
                 "DELETE FROM market_snapshots WHERE snapshot_id LIKE 'SIM-%'",
                 "DELETE FROM sim_orders WHERE parent_order_id LIKE 'SIM-%'",
                 "DELETE FROM parent_orders WHERE parent_order_id LIKE 'SIM-%'"):
@@ -46,6 +51,21 @@ def _insert(con: sqlite3.Connection, o: SimOrder) -> None:
     ins("child_orders", o.children)
     ins("execution_fills", o.fills)
     ins("market_snapshots", o.snapshots)
+    con.executemany(
+        """INSERT OR IGNORE INTO market_observations
+           (observation_id, symbol, data_timestamp, received_at, last_price, bid_price, ask_price,
+            open_price, high_price, low_price, volume, source, source_type, observation_kind,
+            data_quality_status, market_session)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        [
+            (
+                f"{row['snapshot_id']}-OBS", row["symbol"], row["timestamp"], row["timestamp"],
+                row["last_price"], row["bid_price_1"], row["ask_price_1"], None, None, None,
+                row["total_volume"], "SIMULATED", "simulated", "quote", "simulated", "unknown",
+            )
+            for row in o.snapshots
+        ],
+    )
 
 
 def plan(n: int, scenario_keys=None) -> list[tuple]:

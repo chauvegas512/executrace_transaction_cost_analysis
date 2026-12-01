@@ -58,9 +58,30 @@ Mô phỏng chạy offline. Kết quả được đánh dấu `SIMULATED`, chỉ
 - **Fill rate và giá khớp trung bình.**
 - **Phân rã chi phí:** delay, execution, opportunity và explicit cost.
 - **Thông tin spread và diễn biến giá sau giao dịch**, nếu dữ liệu cần thiết có sẵn.
+- **Gợi ý cách đặt lệnh:** chiến lược slice, mức chủ động và mức hạn chế khi spread/rủi ro khớp chưa đủ.
 - **Cảnh báo chất lượng dữ liệu** và nguồn dữ liệu được dùng để tính.
 
 IS dương thể hiện chi phí bất lợi theo cách tính của ứng dụng. Một số chỉ số cần giá tham chiếu và dữ liệu thị trường phù hợp; nếu thiếu dữ liệu, ứng dụng sẽ báo chưa tính được thay vì tự tạo giá.
+
+## Ước tính Pre-trade không tạo order ID
+
+Muốn tham khảo spread/chi phí trước khi đặt lệnh, vào trang **Ước tính Pre-trade** trên dashboard. Nhập mã cổ phiếu, chiều mua/bán và khối lượng rồi nhấn **Ước tính**. Trang này:
+
+- Không tạo parent order, không tạo `PO-...`, không cần `neo_order_id` và không gửi lệnh lên NEO.
+- Chỉ đọc bid/ask từ snapshot NEO gần nhất đã được ghi vào database; không có snapshot hợp lệ thì sẽ báo chưa thể ước tính.
+- Hiển thị timestamp của snapshot. Timestamp không đảm bảo quote còn mới; đặc biệt ngoài giờ giao dịch, không coi giá cũ là quote hiện tại.
+- Cho kết quả tham khảo dựa trên spread, không phải TCA thực, không đảm bảo lệnh sẽ khớp và không thay thế dự báo tác động thị trường/chi phí thực tế.
+
+Để thu thập snapshot, mở PowerShell tại thư mục dự án trong giờ giao dịch:
+
+```powershell
+.\run neo check-login
+.\run neo live --symbols MWG
+```
+
+Đổi `MWG` thành mã cần theo dõi. Để cửa sổ `live` chạy; lệnh này ghi các dữ liệu NEO thực sự nhận được vào database. Tải lại dashboard và kiểm tra số **Market snapshots NEO** ở trang **Dữ liệu thực** có tăng, sau đó thử lại trang **Ước tính Pre-trade**.
+
+Nếu báo chưa có snapshot, hãy kiểm tra mã cổ phiếu, trạng thái đăng nhập/kết nối và đảm bảo luồng đã nhận được `stockInfo` cho mã đó. Không dùng `neo record` thay cho `neo live`: `record` chỉ lưu JSONL, chưa ghi database cho đến khi chạy `.\run neo replay --file neo_raw.jsonl`. Ngoài giờ, NEO có thể không phát quote; khả năng có dữ liệu sau giờ chưa được xác minh. CSV chỉ có giá đóng cửa không có bid/ask nên không đủ để tính spread.
 
 ## Phân tích một lệnh thực từ NEO
 
@@ -89,17 +110,21 @@ Kiểm tra đăng nhập:
 2. Nhập mã cổ phiếu, chiều mua/bán, khối lượng, giá tại thời điểm quyết định và thời gian kết thúc đánh giá.
 3. Nhấn **Lưu lệnh cần phân tích** và ghi lại mã `PO-...` hiện trên trang.
 
-`PO-...` là mã parent order do EXECUTRACE tạo. Đây **không phải** mã lệnh NEO.
+`PO-...` là mã parent order nội bộ do EXECUTRACE tạo. Đây **không phải** mã lệnh NEO. Nếu chỉ muốn ước tính trước giao dịch mà không tạo bất kỳ mã lệnh nào, dùng trang **Ước tính Pre-trade** ở trên. Form này dành cho trường hợp muốn tạo lệnh theo dõi trong EXECUTRACE:
+
+- Nếu database đã có snapshot bid/ask NEO cho mã cổ phiếu, dashboard hiển thị spread, chi phí tham khảo và đề xuất chia lệnh.
+- Nếu chưa có snapshot, dashboard không ước tính giả; cần chạy thu thập NEO hoặc cung cấp quote hợp lệ.
+- TCA đầy đủ sau khớp vẫn cần fills, arrival/evaluation benchmark và dữ liệu thị trường phù hợp.
 
 ### Bước 3: Bắt đầu thu thập dữ liệu và đặt lệnh trên NEO
 
 Trong giờ giao dịch, mở một cửa sổ PowerShell tại thư mục dự án và chạy:
 
 ```powershell
-.\run neo live --symbols MWG --out neo_raw.jsonl
+.\run neo live --symbols MWG
 ```
 
-Đổi `MWG` thành mã cổ phiếu bạn muốn theo dõi. Để cửa sổ này chạy trong lúc đặt lệnh trên app NEO; dữ liệu sẽ được ghi vào database. Tùy chọn `--out` đồng thời lưu bản ghi thô vào `neo_raw.jsonl`.
+Đổi `MWG` thành mã cổ phiếu bạn muốn theo dõi. Để cửa sổ này chạy trong lúc đặt lệnh trên app NEO; dữ liệu sẽ được ghi vào database. Nếu muốn đồng thời lưu bản ghi thô thành JSONL, có thể thêm tùy chọn `--out neo_raw.jsonl`.
 
 Sau đó, đặt lệnh bằng app NEO như bình thường. Mã `orderId` được NEO cấp cho lệnh sẽ có trong chi tiết/lịch sử lệnh trên NEO; khi dùng tùy chọn `--out`, có thể tìm trường `"orderId"` trong file `neo_raw.jsonl`.
 
@@ -125,7 +150,13 @@ Lệnh này chụp các benchmark có thể lấy từ dữ liệu đã thu th�
 
 ## Xem dữ liệu ngoài giờ giao dịch
 
-Dashboard đọc dữ liệu đã lưu trong database, nên bạn có thể xem và phân tích dữ liệu cũ ngoài giờ giao dịch. Tuy nhiên, ứng dụng không thể thu thập lại giá thị trường hoặc fills đã không được ghi nhận trước đó.
+`.\run neo live --symbols MWG` giữ kết nối và ghi mọi `stockInfo` NEO thực sự gửi. Hiện chưa xác minh được NEO có tiếp tục phát `stockInfo` sau khi sàn đóng cửa; ứng dụng không tạo giá thay thế nếu luồng dừng. Mapping NEO hiện không có exchange timestamp, nên các observation này mang quality `receive_time_only`; chúng không được coi bid/ask là quote hậu giao dịch đã xác thực.
+
+Để bổ sung giá lịch sử cùng ngày, trong dashboard **Dữ liệu thực → Nạp dữ liệu lịch sử từ provider** tải CSV do nguồn dữ liệu bạn có quyền sử dụng cung cấp. CSV tối thiểu cần `symbol,timestamp,close` (có thể dùng `Date,Close` cho daily close); tùy chọn `open,high,low,volume,bid,ask,market_session`. Chọn đúng nguồn và trạng thái theo công bố của provider; mặc định là `unknown`. Daily close được lưu như last price, **không** suy ra bid/ask hoặc spread từ close.
+
+SDK NEO cục bộ có endpoint intraday cho chỉ số thị trường, nhưng chưa thấy endpoint lịch sử OHLCV cho từng cổ phiếu. Vì vậy, dữ liệu lịch sử cổ phiếu phải được cung cấp bởi provider/CSV riêng cho đến khi NEO xác nhận API đó.
+
+Với parent order có fill, mục **Post-trade Monitoring** có thể lưu quan sát 5/15/30/60 phút, cuối phiên, giá đóng cửa và T+1 khi dữ liệu tương ứng đã tồn tại. Chọn **Cập nhật quan sát theo horizon** sau khi nạp hoặc thu thập dữ liệu. Các benchmark này tách khỏi `evaluation_price` và TCA gốc. Hệ thống chỉ tính horizon ngắn khi có quan sát trong 5 phút sau mốc; cuối phiên cần source đánh dấu `regular`/`auction`; T+1 yêu cầu daily close vào ngày làm việc kế tiếp. Lịch ngày nghỉ và giờ phiên chưa được cấu hình tự động, nên mốc không xác nhận được sẽ hiện thiếu/không xác định.
 
 Nếu muốn lưu dữ liệu NEO ra file để nạp vào database sau:
 
